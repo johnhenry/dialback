@@ -325,7 +325,7 @@ test("createBrowsermeshTransport / acceptBrowsermeshConnections", { skip: !hasWe
     await acceptLoop;
   });
 
-  await t.test("Agent's `transport` option never resolves its connection on a rejected handshake", async () => {
+  await t.test("Agent's `transport` option rejects its connection on a rejected handshake", async () => {
     const net = new VirtualNetwork();
     const address = `mem://localhost:${port++}`;
     const listenerIdentity = await PodIdentity.generate();
@@ -348,14 +348,16 @@ test("createBrowsermeshTransport / acceptBrowsermeshConnections", { skip: !hasWe
       observedError = error;
     });
 
+    // Without `reconnect`, a failed connection rejects `connection` (it
+    // used to stay pending forever, which also left `close()` pending).
     const outcome = await Promise.race([
-      agent.connection.then(() => "resolved"),
-      new Promise((resolve) => setTimeout(() => resolve("timeout"), 200)),
+      agent.connection.then(() => "resolved", () => "rejected"),
+      new Promise((resolve) => setTimeout(() => resolve("timeout"), 2000)),
     ]);
     assert.strictEqual(
       outcome,
-      "timeout",
-      "agent.connection must not resolve when the identity handshake is rejected"
+      "rejected",
+      "agent.connection must reject, not resolve, when the identity handshake is rejected"
     );
     assert.ok(observedError, "Agent should emit an 'error' event for the failed handshake");
 
@@ -456,5 +458,21 @@ test("end-to-end: Server + Agent over the browsermesh transport, through a real 
 
     assert.strictEqual(response.status, 201);
     assert.strictEqual(response.data, `echo: ${payload}`);
+  });
+
+  await t.test("an agent that disconnects is unregistered from the Server", async () => {
+    agent.serve(async () => new Response("from the agent"));
+    assert.ok(server.getConnectionByIndex(0), "agent registered");
+    await agent.close();
+    const start = Date.now();
+    while (server.getConnectionByIndex(0)) {
+      if (Date.now() - start > 3000) throw new Error("agent still registered after it closed");
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    // With no agent left, the request falls through to the default handler
+    // instead of waiting on a connection that is gone.
+    const response = await server.fetch("http://test.local/after-close");
+    assert.strictEqual(response.status, 200);
+    assert.strictEqual(await response.text(), "");
   });
 });

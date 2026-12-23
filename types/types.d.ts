@@ -19,13 +19,42 @@ export interface ServerOptions {
    */
   allowUnauthenticatedAgents?: boolean;
   log?: number;
+  /**
+   * With a `secret`: how long (ms) a registered connection may take to
+   * complete the agent handshake before it is closed. Default `10000`;
+   * `0` disables the timeout. A connection is never routed requests before
+   * its handshake completes, whatever this is set to.
+   */
+  handshakeTimeout?: number;
 }
+
+/** Second argument passed to the handler given to `Agent#serve()`. */
+export interface AgentRequestContext {
+  /** The request id (same as `proxy.requestId`). */
+  id: string;
+  proxy: { agentId: string; requestId: string };
+  /** A fresh, empty `Map` for each request. */
+  state: Map<any, any>;
+}
+
+export type AgentHandler = (
+  request: Request,
+  context: AgentRequestContext
+) => Response | Promise<Response>;
 
 export interface AgentOptions {
   reconnect?: number;
   log?: number;
+  /** Accepted, but not called by the current implementation. */
   abort?: () => Response | Promise<Response>;
   secret?: string;
+  /** Runs before the handler; may return a replacement `Request`. */
+  onRequest?: (request: Request) => Request | void | Promise<Request | void>;
+  /** Runs after the handler; may return a replacement `Response`. */
+  onResponse?: (
+    request: Request,
+    response: Response
+  ) => Response | void | Promise<Response | void>;
   /**
    * Pluggable connection factory, used instead of `new WebSocket(address)`
    * when provided. Must resolve with an already-connected `Connection` --
@@ -85,7 +114,10 @@ export interface InvertedAsyncIteratorOptions {
  * `Server`/`Agent` directly), so they were phantom declarations.
  */
 export declare class Server {
-  constructor(defaultHandler?: () => Response | Promise<Response>, options?: ServerOptions);
+  constructor(
+    defaultHandler?: (request: Request) => Response | Promise<Response>,
+    options?: ServerOptions
+  );
   addConnection(connection: Connection): Promise<Connection>;
   removeConnection(connection: Connection): void;
   removeConnectionById(id: string): void;
@@ -106,48 +138,43 @@ export declare class Server {
 
 export declare class Agent {
   constructor(address: string, options?: AgentOptions);
-  readonly connection: Promise<Connection>;
-  serve(
-    handler: (request: Request, options: { id: string }) => Promise<Response>
-  ): void;
+  /**
+   * Resolves once connected and the handshake message is sent (the server
+   * does not acknowledge it). Rejects if the first connection fails and
+   * `reconnect` is not set, or if `close()` is called first. `null` after
+   * `close()`.
+   */
+  readonly connection: Promise<Connection> | null;
+  serve(handler: AgentHandler): void;
   close(): Promise<void>;
+  [Symbol.asyncDispose](): Promise<void>;
+  /**
+   * `Agent` is an event emitter (`node:events` under Node and Deno).
+   * `"error"`: a connection, transport or handler error. `"close"`: after
+   * `close()`.
+   */
+  on(event: "error", listener: (error: unknown) => void): this;
+  on(event: "close", listener: () => void): this;
+  on(event: string, listener: (...args: any[]) => void): this;
+  once(event: string, listener: (...args: any[]) => void): this;
+  off(event: string, listener: (...args: any[]) => void): this;
+  addListener(event: string, listener: (...args: any[]) => void): this;
+  removeListener(event: string, listener: (...args: any[]) => void): this;
+  removeAllListeners(event?: string): this;
+  listenerCount(event: string): number;
+  emit(event: string, ...args: any[]): boolean;
 }
 
-export declare function doConnection(
-  connection: Connection,
-  options?: ConnectionOptions
-): [(data: any) => void, AsyncGenerator<any, void, unknown>, () => void];
-
-export declare function invertedAsyncIterator(
-  bufferSize?: number,
-  bufferOverrunStrategy?: BufferOverRunStrategy
-): [
-  () => AsyncGenerator<any, void, unknown>,
-  (data: any) => any,
-  () => void,
-  () => any
-];
-
-export declare function withResolvers<T>(): {
-  promise: Promise<T>;
-  resolve: (value: T) => void;
-  reject: (reason?: any) => void;
-};
-
-export declare function resolveAfter<T>(
-  ms?: number,
-  options?: { value?: T; signal?: AbortSignal }
-): Promise<T>;
-
-// Constants
-export declare const KILLED: unique symbol;
-export declare const bufferOverRunStrategies: {
+// The two types below describe values that are not exported from the package
+// root (`LOG_LEVELS` is exported by the `./server` and `./agent` subpaths
+// only). They are types here, used by the JSDoc in the source files.
+export type bufferOverRunStrategies = {
   ERROR: "error";
   DROP: "drop";
   SHIFT: "shift";
   DIE: "die";
 };
-export declare const LOG_LEVELS: {
+export type LOG_LEVELS = {
   NONE: 0;
   ERROR: 1;
   WARN: 2;

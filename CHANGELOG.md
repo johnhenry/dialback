@@ -7,6 +7,85 @@ and this project will adhere to [Semantic Versioning](https://semver.org/spec/v2
 
 ## [Unreleased]
 
+### Security
+
+- **A connection is only routed requests after its handshake presented the
+  `secret`.** `addConnection()` used to make a socket a routing candidate at
+  once, before any handshake, so a peer that connected and sent nothing could
+  be handed proxied requests. With a `secret` set, the server now routes only
+  to connections that completed the handshake, ignores every other message
+  from a connection until then, accepts a response only from the connection
+  the request was sent to, and closes a connection that has not completed the
+  handshake within the new `handshakeTimeout` option (default 10000 ms, `0`
+  disables). `allowUnauthenticatedAgents` without a `secret` is unchanged.
+- **A frame that is not a JSON object no longer throws out of the socket
+  listener** (it could end the server process); it is ignored. A response the
+  server cannot build (missing payload, invalid status or headers) now fails
+  that one request instead of ending the connection's read loop, and an
+  invalid `statusText` is dropped.
+- **A socket `error` on an agent connection** (for example a protocol
+  violation by the peer) is now handled by `addConnection()` instead of being
+  thrown as an uncaught exception.
+- A handler error's message is no longer sent to the client as the response
+  status text; the client gets `500 Internal Server Error`.
+
+### Added
+
+- **Cancellation.** `Server#fetch()` honours `request.signal`: when it aborts,
+  the returned promise rejects with the signal's reason (or the response body
+  errors, if already streaming) and the agent receives a new `request:abort`
+  message, which aborts `request.signal` in the agent's handler. `listen()`
+  passes the client connection to webwire, so a client that disconnects
+  cancels its tunnelled request. There is still no built-in timeout; use
+  `AbortSignal.timeout(ms)` on the request.
+- `types/server.d.ts` and `types/agent.d.ts` for the `./server` and `./agent`
+  subpaths (`LOG_LEVELS`, `upgradeWebSocket`, default exports).
+
+### Fixed
+
+- **Agent: an unreachable or restarting server no longer ends the process.**
+  The WebSocket had no `error` listener, so `ECONNREFUSED` was thrown as an
+  uncaught exception even with `reconnect` set. Connection errors are now
+  reported on the agent's `error` event, and a failed first attempt is retried
+  when `reconnect` is set (also for a `transport` that rejects).
+- **Agent: `connection` and `close()` settle when the first connection
+  fails.** Without `reconnect`, `connection` now rejects (it used to stay
+  pending forever, and `close()` with it). `close()` during a connection
+  attempt or a reconnect delay cancels it.
+- **Agent: `close()` with `reconnect` set no longer reconnects.**
+- **Agent: a handler may return a `Response` synchronously** (it used to throw
+  `response.then is not a function`).
+- **Agent: a handler that throws or rejects no longer breaks the
+  connection.** The error message was sent as the status text, which the
+  server could not put in a `Response`, ending its read loop. Agent errors are
+  also no longer thrown when nothing listens for `error`, so the `500` is
+  always sent.
+- **Repeated response headers such as `Set-Cookie` survive the tunnel.** The
+  agent sent headers as an object, which kept only the last value; it now
+  sends a list of pairs. Older servers accept the new form and newer servers
+  accept the old one.
+- **`dialback/browsermesh`: a disconnected agent is unregistered** (requests
+  kept being routed to it and hung).
+- **`listen()` on a port in use rejects** instead of ending the process with
+  an unhandled `EADDRINUSE`.
+- Types: the root declarations no longer declare exports that do not exist
+  (`doConnection`, `invertedAsyncIterator`, `withResolvers`, `resolveAfter`,
+  `KILLED`, `bufferOverRunStrategies`, `LOG_LEVELS`); `AgentOptions` gains
+  `onRequest`/`onResponse`, `Agent` gains the event-emitter methods and
+  `Symbol.asyncDispose`, handlers may return a `Response` synchronously, and
+  `ServerOptions` gains `handshakeTimeout`.
+- README: examples pass a `secret` (they threw without one) and write the
+  response correctly; corrected the notes on the secret comparison, browser
+  bundles, `upgradeWebSocket`, the `abort` option and the license link.
+
+### Changed
+
+- `@johnhenry/webwire` range is now `^0.1.0` (`^0.0.0` could only ever match
+  `0.0.0`).
+- `npm run test:node` also runs `test/strategies.test.mjs`,
+  `test/regressions.test.mjs` and `util/PromisesPlus.test.mjs`. Removed the
+  `start` script (`node server.mjs` only loaded the module and exited).
+
 ## [0.1.0] - 2026-10-08
 
 ### Added

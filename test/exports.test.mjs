@@ -56,3 +56,28 @@ test("./server and ./agent subpaths resolve", async () => {
   assert.strictEqual(typeof (await import("@johnhenry/dialback/server")).Server, "function");
   assert.strictEqual(typeof (await import("@johnhenry/dialback/agent")).Agent, "function");
 });
+
+test("type declarations declare exactly the values each entry exports", async () => {
+  const declared = (file) =>
+    [
+      ...readFileSync(new URL("../types/" + file, import.meta.url), "utf8").matchAll(
+        /^export declare (?:class|function|const) (\w+)/gm
+      ),
+    ].map((match) => match[1]);
+
+  const root = await import("@johnhenry/dialback");
+  assert.deepStrictEqual(declared("types.d.ts").sort(), Object.keys(root).sort());
+
+  assert.strictEqual(pkg.exports["./server"].types, "./types/server.d.ts");
+  assert.strictEqual(pkg.exports["./agent"].types, "./types/agent.d.ts");
+  const server = await import("@johnhenry/dialback/server");
+  const agent = await import("@johnhenry/dialback/agent");
+  assert.deepStrictEqual(
+    ["Server", "default", ...declared("server.d.ts")].sort(),
+    Object.keys(server).sort()
+  );
+  assert.deepStrictEqual(
+    ["Agent", "default", ...declared("agent.d.ts")].sort(),
+    Object.keys(agent).sort()
+  );
+});

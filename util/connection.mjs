@@ -31,7 +31,17 @@ const doConnection = (
     };
     const [generator, enqueue] = invertedAsyncIterator();
     connection.addEventListener("message", (event) => {
-      const data = JSON.parse(event.data);
+      // A peer can send anything. A frame that is not a JSON object is
+      // dropped here instead of throwing out of the socket's listener.
+      let data;
+      try {
+        data = JSON.parse(event.data);
+      } catch {
+        return;
+      }
+      if (data === null || typeof data !== "object") {
+        return;
+      }
       if (showRecieved) {
         console.log("RECIEVED", data);
       }

@@ -23,11 +23,11 @@
       "default": "./transports/handshake.mjs"
     },
     "./server": {
-      "types": "./types/types.d.ts",
+      "types": "./types/server.d.ts",
       "default": "./server.mjs"
     },
     "./agent": {
-      "types": "./types/types.d.ts",
+      "types": "./types/agent.d.ts",
       "default": "./agent.mjs"
     }
   },
@@ -36,14 +36,13 @@
     "provenance": true
   },
   "scripts": {
-    "test:node": "node --test test/node.test.mjs",
+    "test:node": "node --test test/node.test.mjs test/strategies.test.mjs test/regressions.test.mjs util/PromisesPlus.test.mjs",
     "test:deno": "deno test --allow-all test/deno.test.ts",
     "test:int": "node test/integration.test.mjs",
     "test:browsermesh": "node --test test/browsermesh.test.mjs",
     "test:exports": "node --test test/exports.test.mjs",
     "test:all": "node --run test:node && node --run test:deno ",
     "test": "node --run test:node",
-    "start": "node server.mjs",
     "test:browser": "node --test test/browser-bundle.test.mjs",
     "test:close": "node --test test/close.test.mjs"
   },
@@ -72,7 +71,7 @@
     "node": ">=26.0.0"
   },
   "dependencies": {
-    "@johnhenry/webwire": "^0.0.0",
+    "@johnhenry/webwire": "^0.1.0",
     "ws": "^8.18.0"
   },
   "peerDependencies": {

@@ -51,9 +51,15 @@ npm install @johnhenry/dialback
 ```javascript
 import { Server } from "@johnhenry/dialback";
 import http from 'http';
+import { Readable } from 'stream';
 import { WebSocketServer } from 'ws';
 
-const server = new Server(() => new Response("no responder", { status: 500 }));
+// `secret` is required (see "A note on authentication" below); agents must
+// present the same value.
+const server = new Server(
+  () => new Response("no responder", { status: 500 }),
+  { secret: process.env.DIALBACK_SECRET }
+);
 
 // Server#fetch() requires a real Request instance (or a URL string) --
 // Node's IncomingMessage isn't one, so convert it first.
@@ -69,8 +75,13 @@ function toWebRequest(req) {
 
 const httpServer = http.createServer(async (req, res) => {
   const response = await server.fetch(toWebRequest(req));
-  res.writeHead(response.status, response.statusText, Object.fromEntries(response.headers));
-  response.body.pipe(res);
+  // A list of [name, value] pairs keeps repeated headers (Set-Cookie) apart.
+  res.writeHead(response.status, response.statusText, [...response.headers]);
+  if (response.body) {
+    Readable.fromWeb(response.body).pipe(res);
+  } else {
+    res.end();
+  }
 });
 
 const wss = new WebSocketServer({ server: httpServer });
@@ -94,13 +105,20 @@ httpServer.listen(8082, () => {
 // wss.close(); httpServer.close();
 ```
 
+If you do not need your own HTTP server, `await server.listen(8082)` does all
+of the above (and cancels a tunnelled request when its client disconnects).
+
 2. Create Agent
 
 ```javascript
 import { Agent } from "@johnhenry/dialback";
 
 const address = `ws://localhost:8082`;
-const { serve } = new Agent(address, { reconnect: 1000, log: 2 });
+const { serve } = new Agent(address, {
+  reconnect: 1000,
+  log: 2,
+  secret: process.env.DIALBACK_SECRET,
+});
 
 serve(async (request, { id }) => {
   return new Response(`Hello there!`, {
@@ -120,7 +138,10 @@ serve(async (request, { id }) => {
 
 ```javascript
 import { Server } from "npm:@johnhenry/dialback";
-const server = new Server(() => new Response("no responder", { status: 500 }));
+const server = new Server(
+  () => new Response("no responder", { status: 500 }),
+  { secret: Deno.env.get("DIALBACK_SECRET") }
+);
 Deno.serve({ port: 8082 }, (req) => {
   if (req.headers.get("upgrade") !== "websocket") {
     return server.fetch(req);
@@ -138,7 +159,7 @@ Deno.serve({ port: 8082 }, (req) => {
 
 ### Usage in a browser bundle
 
-The root entry (`Server` and `Agent`) and `dialback/browsermesh` contain no Node built-in imports that a browser bundler (Vite, esbuild, Rollup) cannot resolve. Two things are routed through the package's `imports` map: the Node-only HTTP/WebSocket listener behind `Server#listen()` (`#node-listener`), and the `EventEmitter` base class (`#events`, the real `node:events` under Node and Deno, a tiny built-in emitter elsewhere). The `node` condition gets the real implementations, so Node and Deno behave exactly as before; everything else gets import-free stand-ins, so a bundle pulls in neither `node:stream/promises`, `node:events`, `http` nor `@johnhenry/webwire`. In a page, drive the server with `server.fetch(request)` and `server.addConnection(connection)`; `server.listen()` rejects with an error there. What this does not do is make the default `Agent` transport work in a browser: it still dials with the `ws` package, which is a stub in browser bundles, so in a page give the `Agent` a `transport` (for example the `dialback/browsermesh` one).
+The root entry (`Server` and `Agent`) and `dialback/browsermesh` contain no Node built-in imports that a browser bundler (Vite, esbuild, Rollup) cannot resolve. Two things are routed through the package's `imports` map: the Node-only HTTP/WebSocket listener behind `Server#listen()` (`#node-listener`), and the `EventEmitter` base class (`#events`, the real `node:events` under Node and Deno, a tiny built-in emitter elsewhere). The `node` condition gets the real implementations, so Node and Deno behave exactly as before; everything else gets import-free stand-ins, so a bundle pulls in neither `node:stream/promises`, `node:events`, `http` nor `@johnhenry/webwire`. In a page, drive the server with `server.fetch(request)` and `server.addConnection(connection)`; `server.listen()` rejects with an error there. The default `Agent` transport is routed the same way (`#websocket`): the `ws` package under the `node` condition, the platform `WebSocket` elsewhere, so `new Agent("wss://...")` works in a page without a `transport`.
 
 ## API Documentation
 
@@ -158,6 +179,7 @@ new Server(defaultHandler, options)
   - `secret`: A string used for authentication between the server and agents. **Required** unless `allowUnauthenticatedAgents` is set — the constructor throws otherwise, since without a secret the server has nothing to validate an agent handshake against and would accept any agent unverified.
   - `allowUnauthenticatedAgents` (optional): Set to `true` to explicitly opt out of the `secret` requirement and accept any agent handshake with no verification. Default is `false`.
   - `log` (optional): An integer log level (0-4, matching `LOG_LEVELS`/`Agent`'s `log` option). Default is `0` (no logging).
+  - `handshakeTimeout` (optional): With a `secret`, how many milliseconds a registered connection may take to complete the agent handshake before the server closes it. Default is `10000`; `0` disables the timeout.
 
 #### Methods
 
@@ -169,7 +191,7 @@ new Server(defaultHandler, options)
 - `getConnectionByIndex(index)`: Returns the connection at the given position, or `undefined`.
 - `listen(port)`: Starts a built-in Node.js HTTP + WebSocket listener. Node only; in a browser bundle it rejects with an error telling you to use `fetch()` + `addConnection()` instead.
 - `close()`: Closes and unregisters every registered agent connection (rejecting requests still in flight) and, if `listen()` was used, stops the listener. Safe to call when you only ever used `addConnection()` (there is no listener to stop), and safe to call more than once.
-- `fetch(request)`: Handles an incoming HTTP request and returns a `Promise` that resolves to a `Response` object.
+- `fetch(request)`: Handles an incoming HTTP request and returns a `Promise` that resolves to a `Response` object. If `request.signal` aborts, the promise rejects with the signal's reason (or the response body errors, if it is already streaming) and the agent is told to stop. There is no built-in timeout: pass a signal such as `AbortSignal.timeout(ms)` if a request must not wait forever on an agent that never answers.
 - `setStrategy(newStrategy)`: Sets the agent selection strategy; throws on an unrecognized value.
 
 #### Properties
@@ -179,7 +201,7 @@ new Server(defaultHandler, options)
 
 #### A note on authentication
 
-The `secret` option is a single shared secret compared (in constant time) against whatever every agent sends in its handshake — there's no per-agent identity, rotation, or session/token model. That's an intentional simplification for now, not an oversight; if you need per-agent credentials or anything more sophisticated, put this behind your own auth layer (e.g. a reverse proxy or VPN in front of the WebSocket port) rather than expecting `dialback` to provide it.
+The `secret` option is a single shared secret compared (in constant time) against whatever every agent sends in its handshake. A connection is registered by `addConnection()` (or by `listen()`), but it is only routed requests, and its response messages are only accepted, after its handshake has presented the secret; a wrong secret closes it at once, and one that sends no handshake is closed after `handshakeTimeout`. With `allowUnauthenticatedAgents` and no `secret` there is nothing to check, so every registered connection is routed requests straight away. Beyond that there's no per-agent identity, rotation, or session/token model. That's an intentional simplification for now, not an oversight; if you need per-agent credentials or anything more sophisticated, put this behind your own auth layer (e.g. a reverse proxy or VPN in front of the WebSocket port) rather than expecting `dialback` to provide it.
 
 `secret` is required precisely because omitting it isn't a safe default — a `Server` with no secret configured would accept a handshake from *any* agent with no verification at all. If that's genuinely what you want (e.g. local development, or a deployment secured entirely at the network layer), pass `allowUnauthenticatedAgents: true` explicitly so it's visible in the code that authentication was deliberately skipped, not merely forgotten.
 
@@ -197,23 +219,34 @@ new Agent(address, options)
 - `options`: An object with the following properties:
   - `reconnect` (optional): The number of milliseconds to wait before attempting to reconnect if the connection is lost.
   - `log` (optional): An integer representing the log level (0-4).
-  - `abort` (optional): A function that returns a `Response` object when a request is aborted.
+  - `abort` (optional): Accepted, but not called by the current implementation. A cancelled request aborts `request.signal` in the handler instead (see `serve` below).
   - `secret` (optional): A string used for authentication between the server and agents.
+  - `onRequest` (optional): `(request) => Request`. Runs before the handler; may return a replacement `Request`.
+  - `onResponse` (optional): `(request, response) => Response`. Runs after the handler; may return a replacement `Response`.
   - `transport` (optional): `(address) => Promise<Connection>`. When provided, used instead of `new WebSocket(address)` to establish the connection — see [Optional: the `dialback/browsermesh` transport](#optional-the-dialbackbrowsermesh-transport) below.
 
 #### Methods
 
-- `serve(handler)`: Sets the request handler function for the agent. The handler function should accept a `Request` object and return a `Promise` that resolves to a `Response` object.
+- `serve(handler)`: Sets the request handler function for the agent. The handler receives a `Request` and a context object (`{ id, proxy: { agentId, requestId }, state }`) and returns a `Response` or a `Promise` of one. `request.signal` aborts if the server cancels the request. If the handler throws or rejects, the client gets a `500 Internal Server Error` (the error's message is not sent to it) and the error is emitted as an `error` event.
+- `close()`: Closes the connection and stops reconnecting, then emits `close`. It also settles when the agent never managed to connect.
 
 #### Properties
 
 - `serve`: A bound version of the `serve` method that can be used to set the request handler.
+- `connection`: A `Promise` for the underlying connection. It resolves once the socket is open and the handshake message has been sent; the server does not acknowledge the handshake, so this does not tell you the secret was accepted. With `reconnect` set, a failed first attempt is retried and the promise resolves when one succeeds. Without it, the promise rejects when the first attempt fails. It also rejects if `close()` is called while still connecting.
+
+#### Events
+
+`Agent` is an event emitter (`node:events` under Node and Deno).
+
+- `error`: a connection error (for example a refused connection or a failing `transport`) or a handler error. If nothing listens for `error`, these are not thrown: a refused connection or a failing handler does not end the process.
+- `close`: emitted by `close()`.
 
 ### Utility Functions
 
 #### upgradeWebSocket(req)
 
-A utility function that creates a WebSocket connection from an HTTP request. This function is primarily used in Deno environments.
+Exported from `@johnhenry/dialback/agent` only (not from the package root). It returns `new Response(null, { websocket: true })`, which is a plain empty `200` response; it does not upgrade a connection. In Deno use `Deno.upgradeWebSocket(req)` as in the example above.
 
 ## Security model
 
@@ -225,8 +258,15 @@ which agent, what those requests contain) is unauthenticated at this layer.
 **What dialback guarantees:**
 
 - **Every agent handshake is checked against `secret`.** The comparison
-  uses `node:crypto`'s `timingSafeEqual` (constant-time), not `!==`, so a
-  wrong guess can't be timed to leak how many leading bytes matched.
+  is constant-time (a plain JS loop over every byte, so it also works in a
+  browser bundle), not `!==`, so a wrong guess can't be timed to leak how
+  many leading bytes matched.
+- **A connection that has not passed that check gets nothing.** When a
+  `secret` is set, requests are only routed to connections whose handshake
+  presented it, every other message from a connection is ignored until
+  then, and a response is only accepted from the connection its request was
+  sent to. A connection that never completes the handshake is closed after
+  `handshakeTimeout` (10 seconds by default).
 - **Authentication cannot be silently skipped.** `new Server(handler,
   options)` throws unless either `secret` is set or
   `allowUnauthenticatedAgents: true` is passed explicitly -- there is no
@@ -384,4 +424,4 @@ Contributions are welcome! Please feel free to submit a Pull Request.
 
 ## License
 
-This project is licensed under the MIT License - see the [LICENSE](LICENSE) file for details.
+This project is licensed under the MIT License - see the [license](license) file for details.
