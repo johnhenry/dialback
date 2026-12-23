@@ -422,6 +422,22 @@ and networking primitives.
 
 Contributions are welcome! Please feel free to submit a Pull Request.
 
+### Requirements
+
+- **Node.js 26 or later, and npm** (`engines.node`). `npm ci`, then `npm test`
+  runs the Node suite. CI also runs `test:browsermesh`, `test:exports`,
+  `test:browser`, `test:close` and `test:int`, on Linux and Windows; all of
+  them need only Node.
+- **Deno 2**, only for `npm run test:deno` and `npm run test:all` (which runs
+  the Node suite and then the Deno one). The script is
+  `deno test --allow-all test/deno.test.ts`; it resolves the package's
+  dependencies from `node_modules`, so run `npm ci` first, and it downloads
+  `jsr:@std/assert` on first use. Without Deno on `PATH` those two scripts
+  fail with `deno: command not found`; `npm test` is unaffected. The
+  `deno.json` demo tasks need Deno too.
+
+On NixOS the nixpkgs attribute is `deno`.
+
 ## License
 
 This project is licensed under the MIT License - see the [license](license) file for details.
