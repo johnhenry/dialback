@@ -39,7 +39,9 @@ export function createNodeListener({
           // this proxy's original priority: `X-Forwarded-Host` (standard
           // reverse-proxy convention) before `Host`, so the agent sees the
           // URL the original client intended, not this proxy's own host:port.
-          request = toWebRequest(req, { hostHeaders: ["x-forwarded-host", "host"] });
+          // `res` makes `request.signal` abort when the client disconnects
+          // before the response is done, which cancels the tunnelled request.
+          request = toWebRequest(req, { hostHeaders: ["x-forwarded-host", "host"], res });
         } catch (error) {
           logError("Error constructing request:", error);
           res.writeHead(Number.isInteger(error?.status) ? error.status : 500);
@@ -65,6 +67,9 @@ export function createNodeListener({
       });
 
       wss = new WebSocketServer({ server: httpServer });
+      // `ws` re-emits the HTTP server's "error" on the WebSocketServer; with
+      // no listener there it would be thrown as an uncaught exception.
+      wss.on("error", (error) => logError("WebSocket server error:", error));
 
       wss.on("connection", (ws) => {
         log(levels.INFO, "New WebSocket connection established");
@@ -75,12 +80,22 @@ export function createNodeListener({
         });
       });
 
-      await new Promise((resolve) => {
-        httpServer.listen(port, () => {
-          log(levels.INFO, "Server listening on port", port);
-          resolve();
+      try {
+        await new Promise((resolve, reject) => {
+          httpServer.once("error", reject);
+          httpServer.listen(port, () => {
+            httpServer.off("error", reject);
+            log(levels.INFO, "Server listening on port", port);
+            resolve();
+          });
         });
-      });
+      } catch (error) {
+        // For example EADDRINUSE: reject instead of crashing the process.
+        wss.close();
+        httpServer = null;
+        wss = null;
+        throw error;
+      }
     },
 
     async close() {

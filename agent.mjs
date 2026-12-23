@@ -50,6 +50,14 @@ const Agent = class extends EventEmitter {
 
   /** @type {((address: string) => Promise<import('./types/types.d.ts').Connection>) | null} */
   #transportFactory = null;
+  /** Set by `close()`: no reconnecting after that. @type {boolean} */
+  #closed = false;
+  /**
+   * Gives up on the connection attempt (or reconnect delay) in progress and
+   * rejects its promise; `null` once a connection is established.
+   * @type {(() => void) | null}
+   */
+  #cancelPending = null;
 
   /**
    * @param {string} address
@@ -81,6 +89,22 @@ const Agent = class extends EventEmitter {
     }
     this.#connection = this.createConnection(address, secret);
     this.#boundServe = this.unboundServe.bind(this);
+  }
+
+  /**
+   * Report an error on the "error" event. Unlike a bare `emit("error")`, this
+   * does not throw when nobody is listening: a refused connection or a
+   * failing handler must not take the process down.
+   * @param {string} label
+   * @param {unknown} error
+   */
+  #reportError(label, error) {
+    if (this.#log >= LOG_LEVELS.ERROR) {
+      console.error(label, error);
+    }
+    if (this.listenerCount("error") > 0) {
+      this.emit("error", error);
+    }
   }
 
   /**
@@ -122,6 +146,9 @@ const Agent = class extends EventEmitter {
     // the window entirely: every message is seen by exactly one
     // listener, in arrival order, regardless of timing.
     const requestBodyWriters = new Map();
+    // One AbortController per request in flight, aborted when the server
+    // sends "request:abort" (its caller cancelled the request).
+    const requestAborters = new Map();
     setTimeout(async () => {
       for await (const message of this.#recieve) {
         const { kind, id, payload } = message;
@@ -133,27 +160,30 @@ const Agent = class extends EventEmitter {
             body = stream.readable;
             requestBodyWriters.set(id, stream.writable.getWriter());
           }
+          const aborter = new AbortController();
+          requestAborters.set(id, aborter);
 
           let request = new Request(payload.url, {
             method: payload.method,
             headers: payload.headers,
             body: body,
             duplex: "half",
+            signal: aborter.signal,
           });
           if (this.#onRequest) {
             request = (await this.#onRequest(request)) || request;
           }
           try {
-            response = this.#handler(request, {
-              id,
-              proxy: { agentId: this.#id, requestId: id },
-              state: new Map(),
-            });
+            // The handler may return a Response or a Promise of one.
+            response = Promise.resolve(
+              this.#handler(request, {
+                id,
+                proxy: { agentId: this.#id, requestId: id },
+                state: new Map(),
+              })
+            );
           } catch (err) {
-            if (this.#log >= LOG_LEVELS.ERROR) {
-              console.error("Handler error:", err);
-            }
-            this.emit("error", err);
+            this.#reportError("Handler error:", err);
             response = Promise.resolve(
               new Response("Internal Server Error", { status: 500 })
             );
@@ -168,6 +198,12 @@ const Agent = class extends EventEmitter {
                 response =
                   (await this.#onResponse(request, response)) || response;
               }
+              if (aborter.signal.aborted) {
+                // Nobody is waiting for this response any more.
+                requestAborters.delete(id);
+                response.body?.cancel().catch(() => {});
+                return;
+              }
               const session = this.#sessions.get(id);
               this.#sessions.set(id, {
                 ...session,
@@ -177,17 +213,26 @@ const Agent = class extends EventEmitter {
                 kind: "response",
                 id,
                 payload: {
-                  headers: Object.fromEntries(response.headers),
+                  // A list of [name, value] pairs, not an object: an object
+                  // keeps only the last of several Set-Cookie headers.
+                  headers: [...response.headers],
                   statusText: response.statusText,
                   status: response.status,
                   body: !!response.body,
                 },
               });
+              if (!response.body) {
+                requestAborters.delete(id);
+              }
               if (response.body) {
                 setTimeout(async () => {
                   const reader = response.body.getReader();
                   let { value, done } = await reader.read();
                   while (!done) {
+                    if (aborter.signal.aborted) {
+                      reader.cancel().catch(() => {});
+                      return;
+                    }
                     send({
                       kind: "response:body",
                       id,
@@ -202,26 +247,34 @@ const Agent = class extends EventEmitter {
                     }
                     ({ value, done } = await reader.read());
                   }
+                  requestAborters.delete(id);
                   send({ kind: "response:body:end", id });
                 });
               }
             }
           ).catch((err) => {
-            if (this.#log >= LOG_LEVELS.ERROR) {
-              console.error("Response error:", err);
-            }
-            this.emit("error", err);
+            requestAborters.delete(id);
+            if (aborter.signal.aborted) return;
+            // The error's own message stays here (log and "error" event);
+            // it is not sent to the client, and it may not be a valid
+            // status text anyway.
             send({
               kind: "response",
               id,
               payload: {
                 headers: {},
-                statusText: err?.message || "Internal Server Error",
+                statusText: "Internal Server Error",
                 status: 500,
                 body: false,
               },
             });
+            this.#reportError("Response error:", err);
           });
+        } else if (kind === "request:abort") {
+          requestAborters.get(id)?.abort();
+          const writer = requestBodyWriters.get(id);
+          requestBodyWriters.delete(id);
+          writer?.abort().catch(() => {});
         } else if (kind === "request:body") {
           const writer = requestBodyWriters.get(id);
           writer?.write(
@@ -236,6 +289,7 @@ const Agent = class extends EventEmitter {
         }
       }
     });
+    this.#cancelPending = null;
     success(connection);
   }
 
@@ -245,20 +299,51 @@ const Agent = class extends EventEmitter {
    * @returns {Promise<import('./types/types.d.ts').Connection>}
    */
   createConnection(address, secret) {
-    return new Promise((success) => {
+    const promise = new Promise((success, failure) => {
+      // Whether this attempt got as far as an open connection.
+      let established = false;
+      const closedError = () => new Error("Agent closed before connecting");
+
+      // Wait `reconnect` ms, then try again. Returns a promise for the next
+      // connection, which `close()` can cancel.
+      const retryLater = () => {
+        const retry = new Promise((success, failure) => {
+          const timer = setTimeout(() => {
+            success(this.createConnection(address, secret));
+          }, this.#reconnect);
+          this.#cancelPending = () => {
+            clearTimeout(timer);
+            failure(closedError());
+          };
+        });
+        retry.catch(() => {});
+        return retry;
+      };
+
+      // The attempt ended without ever opening: retry if `reconnect` is
+      // set, otherwise reject `connection` instead of leaving it pending.
+      const failed = (error) => {
+        if (this.#closed) {
+          failure(closedError());
+        } else if (this.#reconnect !== undefined) {
+          success(retryLater());
+        } else {
+          failure(error);
+        }
+      };
+
       const closer = () => {
+        if (!established) {
+          failed(new Error(`Could not connect to ${address}`));
+          return;
+        }
+        if (this.#closed || this.#reconnect === undefined) {
+          return;
+        }
         if (this.#log > LOG_LEVELS.WARN) {
           console.log(`reconnecting in ${this.#reconnect} ms`);
         }
-
-        if (this.#reconnect !== undefined) {
-          this.#connection = new Promise(async (success) => {
-            await new Promise((success) =>
-              setTimeout(success, this.#reconnect)
-            );
-            success(this.createConnection(address, secret));
-          });
-        }
+        this.#connection = retryLater();
       };
 
       // Pluggable transport: when provided, used instead of `new
@@ -267,29 +352,62 @@ const Agent = class extends EventEmitter {
       // `transports/browsermesh.mjs`) and resolves with an
       // already-connected `Connection` -- there's no separate "open" event
       // to wait for, so the handshake runs as soon as the factory's promise
-      // resolves. This branch leaves the default `new WebSocket(...)` path
-      // below completely untouched.
+      // resolves.
       if (this.#transportFactory) {
-        Promise.resolve(this.#transportFactory(address))
-          .then((connection) => {
-            connection.on?.("close", closer);
-            this.#runHandshake(connection, secret, success);
-          })
-          .catch((error) => {
-            if (this.#log >= LOG_LEVELS.ERROR) {
-              console.error("Transport connection error:", error);
+        let cancelled = false;
+        this.#cancelPending = () => {
+          cancelled = true;
+          failure(closedError());
+        };
+        Promise.resolve()
+          .then(() => this.#transportFactory(address))
+          .then(
+            (connection) => {
+              if (cancelled) {
+                connection.close?.();
+                return;
+              }
+              established = true;
+              connection.on?.("close", closer);
+              this.#runHandshake(connection, secret, success);
+            },
+            (error) => {
+              if (cancelled) return;
+              this.#reportError("Transport connection error:", error);
+              failed(error);
             }
-            this.emit("error", error);
-          });
+          );
         return;
       }
 
       const connection = new WebSocket(address);
-      const handshaker = () => this.#runHandshake(connection, secret, success);
+      this.#cancelPending = () => {
+        try {
+          connection.close();
+        } catch {}
+        failure(closedError());
+      };
       // addEventListener exists on both `ws` and the platform WebSocket.
-      connection.addEventListener("open", handshaker);
+      connection.addEventListener("open", () => {
+        established = true;
+        this.#runHandshake(connection, secret, success);
+      });
+      // Without an "error" listener `ws` throws the error as an uncaught
+      // exception (a refused connection, a server that went away). A
+      // "close" always follows, which is where retrying happens.
+      connection.addEventListener("error", (event) => {
+        this.#reportError(
+          "Connection error:",
+          event?.error ?? new Error(event?.message || "WebSocket error")
+        );
+      });
       connection.addEventListener("close", closer);
     });
+    // `connection` can now reject (failed first connection without
+    // `reconnect`, or `close()` while connecting); that must not count as an
+    // unhandled rejection when nobody awaits it.
+    promise.catch(() => {});
+    return promise;
   }
 
   /**
@@ -317,12 +435,20 @@ const Agent = class extends EventEmitter {
    * Close the WebSocket connection and emit a 'close' event
    */
   async close() {
-    if (this.#connection) {
-      const connection = await this.#connection;
-      connection.close();
-      this.#connection = null;
-      this.emit("close");
-    }
+    const pending = this.#connection;
+    if (!pending) return;
+    this.#connection = null;
+    // Stops reconnecting, and stops waiting on an attempt still in progress
+    // (so this settles even if the server was never reachable).
+    this.#closed = true;
+    this.#cancelPending?.();
+    this.#cancelPending = null;
+    let connection;
+    try {
+      connection = await pending;
+    } catch {}
+    connection?.close();
+    this.emit("close");
   }
 
   async [Symbol.asyncDispose]() {

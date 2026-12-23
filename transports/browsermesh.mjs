@@ -180,6 +180,9 @@ async function acceptOne(socket, server, identity, { timeoutMs, log, onConnectio
     console.log("dialback/browsermesh: accepted verified connection from", handshake.podId);
   }
 
+  // Unregister the agent when its socket closes, as `Server#listen()` does
+  // for WebSocket agents; otherwise requests keep being routed to it.
+  connection.on("close", () => server.removeConnection?.(connection));
   await server.addConnection(connection);
   onConnection?.(connection, handshake.podId);
 }

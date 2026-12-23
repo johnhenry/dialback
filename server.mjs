@@ -47,12 +47,12 @@ const Server = class {
   /**
    * Pending in-flight requests, keyed by request id, awaiting a
    * `response`/`response:body`/`response:body:end` cycle from an agent.
-   * @type {Map<string, { resolve: (value: Response) => void, reject: (reason?: any) => void, connection: import('./types/types.d.ts').Connection, bodyController: ReadableStreamDefaultController | null }>}
+   * @type {Map<string, { resolve: (value: Response) => void, reject: (reason?: any) => void, connection: import('./types/types.d.ts').Connection, bodyController: ReadableStreamDefaultController | null, detach: () => void }>}
    */
   #pendingRequests = new Map();
   /**
    * Per-connection bookkeeping for every registered (agent) connection.
-   * @type {Map<import('./types/types.d.ts').Connection, { send: (data: any) => void, receive: AsyncGenerator<any, void, unknown>, close: () => void, agentId: string | null, connectedAt: number, lastUsedAt: number | null, readLoop: Promise<void> | null }>}
+   * @type {Map<import('./types/types.d.ts').Connection, { send: (data: any) => void, receive: AsyncGenerator<any, void, unknown>, close: () => void, agentId: string | null, authenticated: boolean, handshakeTimer: any, connectedAt: number, lastUsedAt: number | null, readLoop: Promise<void> | null }>}
    */
   #agents = new Map();
   /** @type {Map<string, import('./types/types.d.ts').Connection>} */
@@ -71,6 +71,8 @@ const Server = class {
   #listening = false;
   /** @type {number} */
   #logLevel = LOG_LEVELS.NONE;
+  /** @type {number} */
+  #handshakeTimeout = 10_000;
 
   /**
    * @param {() => Response} defaultHandler
@@ -82,6 +84,7 @@ const Server = class {
       secret = null,
       allowUnauthenticatedAgents = false,
       log = LOG_LEVELS.NONE,
+      handshakeTimeout = 10_000,
     } = options;
     if (!secret && !allowUnauthenticatedAgents) {
       // Without a secret, `#handleAgentMessage`'s "agent" case has nothing
@@ -104,6 +107,7 @@ const Server = class {
     this.strategy = strategy;
     this.#secret = secret;
     this.#allowUnauthenticatedAgents = allowUnauthenticatedAgents;
+    this.#handshakeTimeout = handshakeTimeout;
     this.#log(LOG_LEVELS.INFO, "Server initialized with ID:", this.#id);
   }
 
@@ -216,17 +220,43 @@ const Server = class {
       receive,
       close: connection.close ? connection.close.bind(connection) : () => {},
       agentId: null,
-      // "Connected" is tracked from registration time (not from a
-      // successful handshake) so the `most-recent` strategy still has a
-      // sensible answer even before/without a handshake, and stays
-      // consistent with how `first`/`last`/`random`/`round-robin` already
-      // operate over raw connections regardless of handshake state.
+      // With a `secret`, a connection is only routed requests (and only has
+      // its response messages accepted) once its handshake has presented
+      // that secret. Without one (`allowUnauthenticatedAgents`) there is
+      // nothing to check, so it is usable as soon as it is registered.
+      authenticated: !this.#secret,
+      handshakeTimer: null,
+      // "Connected" is tracked from registration time, so `most-recent`
+      // orders agents the same way with and without a secret.
       connectedAt: Date.now(),
       lastUsedAt: null,
       readLoop: null,
     };
     this.#agents.set(connection, record);
     this.#connections.push(connection);
+
+    // A socket "error" with no listener is thrown by `ws` as an uncaught
+    // exception (a peer can cause one with an invalid frame).
+    try {
+      connection.addEventListener("error", (event) => {
+        this.#logError("Agent connection error:", event?.error ?? event);
+      });
+    } catch {}
+
+    if (!record.authenticated && this.#handshakeTimeout > 0) {
+      record.handshakeTimer = setTimeout(() => {
+        if (record.authenticated || this.#agents.get(connection) !== record) {
+          return;
+        }
+        this.#logError("Closing connection: no handshake in time");
+        this.removeConnection(connection);
+        try {
+          record.close();
+        } catch {}
+      }, this.#handshakeTimeout);
+      // Never keep the process alive just for this timer.
+      record.handshakeTimer.unref?.();
+    }
 
     record.readLoop = this.#runReceiveLoop(connection, record).catch(
       (error) => {
@@ -245,6 +275,7 @@ const Server = class {
     if (!record) return;
 
     this.#agents.delete(connection);
+    clearTimeout(record.handshakeTimer);
     const index = this.#connections.indexOf(connection);
     if (index !== -1) {
       this.#connections.splice(index, 1);
@@ -259,6 +290,7 @@ const Server = class {
     for (const [id, entry] of this.#pendingRequests) {
       if (entry.connection !== connection) continue;
       this.#pendingRequests.delete(id);
+      entry.detach();
       const error = new Error(
         "Agent connection closed before response completed"
       );
@@ -337,7 +369,12 @@ const Server = class {
    */
   async #runReceiveLoop(connection, record) {
     for await (const message of record.receive) {
-      this.#handleAgentMessage(connection, record, message);
+      try {
+        this.#handleAgentMessage(connection, record, message);
+      } catch (error) {
+        // One malformed message must not end the loop for this connection.
+        this.#logError("Error handling agent message:", error);
+      }
     }
   }
 
@@ -348,6 +385,14 @@ const Server = class {
    */
   #handleAgentMessage(connection, record, message) {
     const { kind, id, payload } = message;
+    if (kind !== "agent" && !record.authenticated) {
+      this.#log(
+        LOG_LEVELS.WARN,
+        "Ignored message before handshake completed:",
+        kind
+      );
+      return;
+    }
     switch (kind) {
       case "agent": {
         if (this.#secret !== null && !this.#secretMatches(message.secret)) {
@@ -361,6 +406,8 @@ const Server = class {
           } catch {}
           return;
         }
+        record.authenticated = true;
+        clearTimeout(record.handshakeTimer);
         record.agentId = message.agent;
         this.#agentsById.set(message.agent, connection);
         this.#log(LOG_LEVELS.INFO, "Agent registered:", message.agent);
@@ -368,7 +415,8 @@ const Server = class {
       }
       case "response": {
         const entry = this.#pendingRequests.get(id);
-        if (!entry) {
+        // Only the connection the request was sent to may answer it.
+        if (!entry || entry.connection !== connection) {
           this.#log(
             LOG_LEVELS.WARN,
             "Received response for unknown/expired request:",
@@ -376,40 +424,56 @@ const Server = class {
           );
           return;
         }
-        const headers = new Headers(payload.headers || {});
-        if (payload.body) {
-          let controller = null;
-          const stream = new ReadableStream({
-            start(c) {
-              controller = c;
-            },
-          });
-          entry.bodyController = controller;
-          entry.resolve(
-            new Response(stream, {
-              status: payload.status,
+        let controller = null;
+        let response;
+        try {
+          // `headers` is an object from agents up to 0.1.0 and a list of
+          // [name, value] pairs from later ones (keeps repeated headers such
+          // as Set-Cookie apart); `Headers` accepts both.
+          const headers = new Headers(payload.headers || {});
+          const stream = payload.body
+            ? new ReadableStream({
+                start(c) {
+                  controller = c;
+                },
+              })
+            : null;
+          const init = { status: payload.status, headers };
+          try {
+            response = new Response(stream, {
+              ...init,
               statusText: payload.statusText,
-              headers,
+            });
+          } catch {
+            // A statusText `Response` refuses (not Latin-1, multi-line).
+            response = new Response(stream, init);
+          }
+        } catch (error) {
+          this.#pendingRequests.delete(id);
+          entry.detach();
+          entry.reject(
+            new Error("Agent sent a response that could not be used", {
+              cause: error,
             })
           );
+          return;
+        }
+        if (payload.body) {
+          entry.bodyController = controller;
+          entry.resolve(response);
           record.send({ kind: "response:body?", id });
         } else {
-          entry.resolve(
-            new Response(null, {
-              status: payload.status,
-              statusText: payload.statusText,
-              headers,
-            })
-          );
+          entry.resolve(response);
           // No body means the request/response cycle is already complete.
           record.lastUsedAt = Date.now();
           this.#pendingRequests.delete(id);
+          entry.detach();
         }
         break;
       }
       case "response:body": {
         const entry = this.#pendingRequests.get(id);
-        if (!entry || !entry.bodyController) {
+        if (!entry || entry.connection !== connection || !entry.bodyController) {
           this.#log(
             LOG_LEVELS.WARN,
             "Received response:body for unknown/non-streaming request:",
@@ -430,7 +494,7 @@ const Server = class {
       }
       case "response:body:end": {
         const entry = this.#pendingRequests.get(id);
-        if (!entry || !entry.bodyController) {
+        if (!entry || entry.connection !== connection || !entry.bodyController) {
           this.#log(
             LOG_LEVELS.WARN,
             "Received response:body:end for unknown/non-streaming request:",
@@ -446,6 +510,7 @@ const Server = class {
         // The body finished draining: the cycle is now complete.
         record.lastUsedAt = Date.now();
         this.#pendingRequests.delete(id);
+        entry.detach();
         break;
       }
       default:
@@ -477,8 +542,7 @@ const Server = class {
       req = request;
       opts = { options, ...moreOptions };
     }
-    // Promise.withResolvers() is Node 22+ only -- this package's engines
-    // range goes down to 14.0.0. Portable manual-executor equivalent.
+    // Manual executor rather than Promise.withResolvers() (see AGENTS.md).
     let resolve, reject;
     const promise = new Promise((res, rej) => {
       resolve = res;
@@ -506,12 +570,13 @@ const Server = class {
    * Select a connection according to the current strategy, preferring
    * whichever bookkeeping timestamp the strategy needs.
    * @param {"connectedAt" | "lastUsedAt"} field
+   * @param {import('./types/types.d.ts').Connection[]} connections
    * @returns {import('./types/types.d.ts').Connection | null}
    */
-  #pickByTimestamp(field) {
+  #pickByTimestamp(field, connections) {
     let best = null;
     let bestTime = -Infinity;
-    for (const connection of this.#connections) {
+    for (const connection of connections) {
       const record = this.#agents.get(connection);
       const time = record?.[field];
       if (typeof time === "number" && time > bestTime) {
@@ -530,7 +595,15 @@ const Server = class {
    */
   commit(request, options, resolve, reject) {
     const id = randId("req-");
-    const connections = this.#connections;
+    const signal = request.signal;
+    if (signal?.aborted) {
+      reject(signal.reason);
+      return;
+    }
+    // Only connections that completed the handshake are candidates.
+    const connections = this.#connections.filter(
+      (candidate) => this.#agents.get(candidate)?.authenticated
+    );
     if (connections.length === 0) {
       this.#log(LOG_LEVELS.DEBUG, "No agents available, using default handler");
       try {
@@ -559,10 +632,10 @@ const Server = class {
       case "last-used":
         // Falls back to the first connection if no agent has completed a
         // request/response cycle yet.
-        connection = this.#pickByTimestamp("lastUsedAt") ?? connections[0];
+        connection = this.#pickByTimestamp("lastUsedAt", connections) ?? connections[0];
         break;
       case "most-recent":
-        connection = this.#pickByTimestamp("connectedAt") ?? connections[0];
+        connection = this.#pickByTimestamp("connectedAt", connections) ?? connections[0];
         break;
       default:
         reject(new Error(`Invalid strategy: ${this.#strategy}`));
@@ -575,12 +648,32 @@ const Server = class {
       return;
     }
 
-    this.#pendingRequests.set(id, {
+    const entry = {
       resolve,
       reject,
       connection,
       bodyController: null,
-    });
+      detach: () => {},
+    };
+    this.#pendingRequests.set(id, entry);
+
+    // Cancellation: when the request's signal aborts, stop waiting, fail the
+    // response body if it is already streaming, and tell the agent.
+    if (signal) {
+      const onAbort = () => {
+        if (this.#pendingRequests.get(id) !== entry) return;
+        this.#pendingRequests.delete(id);
+        try {
+          entry.bodyController?.error(signal.reason);
+        } catch {}
+        reject(signal.reason);
+        try {
+          record.send({ kind: "request:abort", id });
+        } catch {}
+      };
+      signal.addEventListener("abort", onAbort, { once: true });
+      entry.detach = () => signal.removeEventListener("abort", onAbort);
+    }
 
     const headers = {};
     for (const [key, value] of request.headers.entries()) {
