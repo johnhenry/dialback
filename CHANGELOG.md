@@ -7,6 +7,12 @@ and this project will adhere to [Semantic Versioning](https://semver.org/spec/v2
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-24
+
+**Upgrade the server before its agents.** An older server ignores the new
+`response:body:error` message, so with a new agent and an old server a
+response body that fails part way leaves the client waiting.
+
 ### Security
 
 - **A connection is only routed requests after its handshake presented the
