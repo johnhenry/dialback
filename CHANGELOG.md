@@ -26,6 +26,15 @@ and this project will adhere to [Semantic Versioning](https://semver.org/spec/v2
 - **A socket `error` on an agent connection** (for example a protocol
   violation by the peer) is now handled by `addConnection()` instead of being
   thrown as an uncaught exception.
+- **One request can no longer end the agent.** In Node an unhandled rejection
+  ends the process, and several things a request can cause were unhandled: a
+  handler that cancels `request.body` or stops reading it part way, a client
+  that disconnects during an upload, a response body that fails part way
+  (such as a proxied `fetch()` that is cut off), an `onRequest` that throws,
+  and a request message the agent cannot use. Each now fails that one request
+  and is reported on the `error` event. The server also learns of a response
+  body that failed (new `response:body:error` message) and errors the client's
+  response instead of leaving it open.
 - A handler error's message is no longer sent to the client as the response
   status text; the client gets `500 Internal Server Error`.
 

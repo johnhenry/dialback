@@ -502,3 +502,123 @@ test("listen() on a port that is already in use rejects", async () => {
     await server.close();
   }
 });
+
+test("one request cannot end the agent", async (t) => {
+  // An unhandled rejection fails these tests, as it would end a process.
+  const withTunnel = async (t, handler, agentOptions = {}) => {
+    const port = await freePort();
+    const server = new Server(none, { secret: "s" });
+    await server.listen(port);
+    const agent = new Agent(`ws://127.0.0.1:${port}`, { secret: "s", ...agentOptions });
+    const errors = [];
+    agent.on("error", (error) => errors.push(error));
+    agent.serve(handler);
+    t.after(async () => {
+      await agent.close();
+      await server.close();
+    });
+    const url = `http://127.0.0.1:${port}/`;
+    const stillServes = () =>
+      until(async () => (await fetch(`${url}ok`)).status === 200, "agent answers", 2000);
+    await until(async () => (await fetch(`${url}ok`)).status === 200, "agent connected");
+    return { url, port, errors, stillServes };
+  };
+  const big = "a".repeat(500_000);
+
+  await t.test("a handler that cancels the request body", async (t) => {
+    const { url, stillServes } = await withTunnel(t, async (request) => {
+      await request.body?.cancel();
+      return new Response("done");
+    });
+    const response = await within(fetch(url, { method: "POST", body: big }), 2000, "POST");
+    assert.strictEqual(await response.text(), "done");
+    await stillServes();
+  });
+
+  await t.test("a handler that stops reading the request body part way", async (t) => {
+    const { url, stillServes } = await withTunnel(t, async (request) => {
+      if (!request.body) return new Response("ok");
+      const reader = request.body.getReader();
+      await reader.read();
+      await reader.cancel();
+      return new Response("too large", { status: 413 });
+    });
+    const response = await within(fetch(url, { method: "POST", body: big }), 2000, "POST");
+    assert.strictEqual(response.status, 413);
+    await stillServes();
+  });
+
+  await t.test("a client that disconnects during an upload", async (t) => {
+    let aborted = false;
+    const { port, stillServes } = await withTunnel(t, async (request) => {
+      if (!request.body) return new Response("ok");
+      await new Promise((resolve) => request.signal.addEventListener("abort", resolve));
+      aborted = true;
+      // Reads late, like a handler that checks the caller first.
+      return new Response(await request.arrayBuffer());
+    });
+    const socket = net.connect(port, "127.0.0.1");
+    socket.on("error", () => {});
+    socket.write(`POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 1000000\r\n\r\n${"a".repeat(200_000)}`);
+    await sleep(100);
+    socket.destroy();
+    await until(() => aborted, "handler's signal aborted");
+    await sleep(50);
+    await stillServes();
+  });
+
+  await t.test("a response body that fails part way", async (t) => {
+    const { url, errors, stillServes } = await withTunnel(t, (request) => {
+      if (request.url.endsWith("/ok")) return new Response("ok");
+      let sent = false;
+      return new Response(
+        new ReadableStream({
+          async pull(controller) {
+            if (sent) throw new Error("upstream went away");
+            sent = true;
+            controller.enqueue(new TextEncoder().encode("part"));
+            await sleep(20);
+          },
+        })
+      );
+    });
+    await assert.rejects(within(fetch(url).then((r) => r.text()), 2000, "body"), TypeError);
+    await stillServes();
+    assert.strictEqual(errors[0]?.message, "upstream went away");
+  });
+
+  await t.test("an onRequest that throws", async (t) => {
+    const onRequest = (request) => {
+      if (request.url.endsWith("/bad")) throw new Error("hook");
+    };
+    const { url, errors, stillServes } = await withTunnel(t, () => new Response("ok"), { onRequest });
+    const response = await within(fetch(`${url}bad`), 2000, "GET /bad");
+    assert.strictEqual(response.status, 500);
+    assert.strictEqual(errors[0]?.message, "hook");
+    await stillServes();
+  });
+
+  await t.test("request messages that cannot be used", async () => {
+    const connection = new MockConnection();
+    const agent = new Agent("mock:", { secret: "s", transport: async () => connection });
+    agent.serve(async (request) => new Response(await request.text()));
+    await agent.connection;
+    const start = { url: "http://a.test/", method: "POST", headers: {}, body: true };
+    deliver(connection, { kind: "request", id: "no-payload" });
+    deliver(connection, { kind: "request", id: "bad-url", payload: { ...start, url: "::" } });
+    deliver(connection, { kind: "request", id: "get-body", payload: { ...start, method: "GET" } });
+    deliver(connection, { kind: "request", id: "bad-base64", payload: start });
+    deliver(connection, { kind: "request:body", id: "bad-base64", payload: { body: "*", bodyKind: "base64" } });
+    deliver(connection, { kind: "request:body", id: "unknown" });
+    deliver(connection, { kind: "request", id: "good", payload: { ...start, body: false } });
+    const status = (id) =>
+      connection.sentMessages.find((m) => m.kind === "response" && m.id === id)?.payload.status;
+    await until(() => status("good"), "the good request is answered");
+    assert.strictEqual(status("good"), 200);
+    for (const id of ["no-payload", "bad-url", "get-body", "bad-base64"]) {
+      await until(() => status(id), id);
+      assert.strictEqual(status(id), 500, id);
+    }
+    await agent.close();
+  });
+});
