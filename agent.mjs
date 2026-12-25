@@ -7,6 +7,7 @@ import {
   base64ToBytes,
   doConnection,
   randId,
+  supportsRequestStreams,
 } from "./util/index.mjs";
 
 /** @type {import('./types/types.d.ts').LOG_LEVELS} */
@@ -146,16 +147,57 @@ const Agent = class extends EventEmitter {
     // the window entirely: every message is seen by exactly one
     // listener, in arrival order, regardless of timing.
     const requestBodyWriters = new Map();
+    // Where a Request cannot take a stream as its body (Firefox), a request
+    // with a body waits here, keyed by id, until the whole body has arrived.
+    const streamsRequestBodies = supportsRequestStreams();
+    const collectedRequests = new Map();
     // One AbortController per request in flight, aborted when the server
     // sends "request:abort" (its caller cancelled the request).
     const requestAborters = new Map();
     setTimeout(async () => {
       for await (const message of this.#recieve) {
-        const { kind, id, payload } = message;
+        let { kind, id, payload } = message;
+        let body = null;
+        if (!streamsRequestBodies) {
+          if (kind === "request" && payload.body) {
+            collectedRequests.set(id, { payload, chunks: [] });
+            continue;
+          }
+          const collected = collectedRequests.get(id);
+          if (collected && kind === "request:body") {
+            collected.chunks.push(
+              payload.bodyKind === "base64"
+                ? base64ToBytes(payload.body)
+                : payload.body
+            );
+            continue;
+          }
+          if (collected) {
+            collectedRequests.delete(id);
+            if (kind === "request:body:error") {
+              send({
+                kind: "response",
+                id,
+                payload: {
+                  headers: {},
+                  statusText: "Internal Server Error",
+                  status: 500,
+                  body: false,
+                },
+              });
+              continue;
+            }
+            if (kind === "request:body:end" || kind === "request:end") {
+              // Complete: handle it now, as a request with a whole body.
+              kind = "request";
+              payload = collected.payload;
+              body = new Blob(collected.chunks);
+            }
+          }
+        }
         if (kind === "request") {
           let response;
-          let body = null;
-          if (payload.body) {
+          if (payload.body && !body) {
             const stream = new TransformStream();
             body = stream.readable;
             requestBodyWriters.set(id, stream.writable.getWriter());

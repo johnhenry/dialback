@@ -35,5 +35,20 @@ jobs:
       - run: npm ci
       - run: npm run test:deno
 
+  # Real browsers. Playwright is pinned in package.json to a version whose
+  # Firefox has no Request#body (see test/engines.test.mjs).
+  test-engines:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 26
+      - run: npm ci
+      - run: npx playwright install --with-deps firefox chromium webkit
+      - run: npm run test:engines
+        env:
+          BROWSERS: firefox,chromium,webkit
+
   workflow-lint:
     uses: johnhenry/workflows/.github/workflows/workflow-lint.yml@v1
