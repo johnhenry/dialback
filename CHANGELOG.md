@@ -7,6 +7,24 @@ and this project will adhere to [Semantic Versioning](https://semver.org/spec/v2
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-24
+
+**Upgrade the server before its agents.** An older server ignores the new
+`response:body:error` message, so with a new agent and an old server a
+response body that fails part way leaves the client waiting.
+
+**Breaking for 0.1.0 users** (details below):
+
+- With a `secret`, requests go only to agents that completed the handshake,
+  and a connection that has not done so within `handshakeTimeout` (10 seconds)
+  is closed.
+- `Agent#connection` rejects when the first connection fails without
+  `reconnect`, and is now typed `Promise<Connection> | null`: strict
+  TypeScript code needs a null check before `.then()`.
+- A handler's error message is no longer sent to the client.
+- Type declarations for exports that never existed, and the `start` script,
+  are gone.
+
 ### Security
 
 - **A connection is only routed requests after its handshake presented the
@@ -26,6 +44,29 @@ and this project will adhere to [Semantic Versioning](https://semver.org/spec/v2
 - **A socket `error` on an agent connection** (for example a protocol
   violation by the peer) is now handled by `addConnection()` instead of being
   thrown as an uncaught exception.
+- **One request can no longer end the agent.** In Node an unhandled rejection
+  ends the process, and several things a request can cause were unhandled: a
+  handler that cancels `request.body` or stops reading it part way, a client
+  that disconnects during an upload, a response body that fails part way
+  (such as a proxied `fetch()` that is cut off), an `onRequest` that throws,
+  and a request message the agent cannot use. Each now fails that one request
+  and is reported on the `error` event. The server also learns of a response
+  body that failed (new `response:body:error` message) and errors the client's
+  response instead of leaving it open.
+- **`onRequest` no longer holds up the agent.** The agent waited for it before
+  reading its next message, so an `onRequest` that read the request body
+  stopped the agent for good on the first request with a body, and a slow one
+  delayed every other request. Requests now run `onRequest` side by side.
+- **Agent: errors of a `transport` connection** (a peer that resets it or stops
+  reading) and a handshake that cannot be sent are reported on the `error`
+  event instead of ending the process.
+- **Agent: requests in flight end with their connection or client.** When the
+  connection closes, `request.signal` aborts and an unfinished request body
+  fails; a response body is cancelled at once instead of at its next chunk. A
+  request body that fails at its source now fails in the handler too. The agent
+  also kept every request and response in memory until it exited.
+- **Server: a request body that fails without an `Error`** no longer ends the
+  process.
 - A handler error's message is no longer sent to the client as the response
   status text; the client gets `500 Internal Server Error`.
 

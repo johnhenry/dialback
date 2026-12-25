@@ -19,6 +19,8 @@ const LOG_LEVELS = {
   DEBUG: 4,
 };
 
+const ignore = () => {};
+
 /**
  * @class
  * @implements {import('./types/types.d.ts').Agent}
@@ -28,8 +30,6 @@ const Agent = class extends EventEmitter {
   #connection = null;
   /** @type {string | null} */
   #id = null;
-  /** @type {Map<string, any>} */
-  #sessions = null;
   /** @type {(data: any) => void} */
   #send = null;
   /** @type {AsyncGenerator<any, void, unknown>} */
@@ -84,7 +84,6 @@ const Agent = class extends EventEmitter {
     this.#onRequest = onRequest || null;
     this.#onResponse = onResponse || null;
     this.#transportFactory = transport || null;
-    this.#sessions = new Map();
     if (this.#log > LOG_LEVELS.WARN) {
       console.log("AgentID", this.#id);
     }
@@ -151,183 +150,243 @@ const Agent = class extends EventEmitter {
     // with a body waits here, keyed by id, until the whole body has arrived.
     const streamsRequestBodies = supportsRequestStreams();
     const collectedRequests = new Map();
+    // For telling the server about a failure: the connection itself may be
+    // what failed, and then there is nobody left to tell.
+    const trySend = (message) => {
+      try {
+        send(message);
+      } catch {}
+    };
+    const sendFailure = (id) =>
+      trySend({
+        kind: "response",
+        id,
+        payload: {
+          headers: {},
+          statusText: "Internal Server Error",
+          status: 500,
+          body: false,
+        },
+      });
     // One AbortController per request in flight, aborted when the server
     // sends "request:abort" (its caller cancelled the request).
     const requestAborters = new Map();
-    setTimeout(async () => {
-      for await (const message of this.#recieve) {
-        let { kind, id, payload } = message;
-        let body = null;
-        if (!streamsRequestBodies) {
-          if (kind === "request" && payload.body) {
-            collectedRequests.set(id, { payload, chunks: [] });
-            continue;
+    // Something about request `id` failed: a message that cannot be used, or an
+    // `onRequest` that throws. That ends this request only.
+    const failRequest = (kind, id, err) => {
+      const writer = requestBodyWriters.get(id);
+      requestBodyWriters.delete(id);
+      writer?.abort(err).catch(ignore);
+      collectedRequests.delete(id);
+      const aborted = requestAborters.get(id)?.signal.aborted;
+      // With a writer the handler is already running: its body has just
+      // failed, and it answers the request itself.
+      if (kind === "request" || !writer) {
+        requestAborters.delete(id);
+        // After an abort nobody is waiting, and the failure is expected.
+        if (aborted) return;
+        sendFailure(id);
+      }
+      this.#reportError("Request error:", err);
+    };
+    const handleRequest = async (id, request, aborter) => {
+      let response;
+      if (this.#onRequest) {
+        request = (await this.#onRequest(request)) || request;
+      }
+      try {
+        // The handler may return a Response or a Promise of one.
+        response = Promise.resolve(
+          this.#handler(request, {
+            id,
+            proxy: { agentId: this.#id, requestId: id },
+            state: new Map(),
+          })
+        );
+      } catch (err) {
+        this.#reportError("Handler error:", err);
+        response = Promise.resolve(
+          new Response("Internal Server Error", { status: 500 })
+        );
+      }
+      response.then(
+        async (response = new Response(null, { status: 500 })) => {
+          if (this.#onResponse) {
+            response =
+              (await this.#onResponse(request, response)) || response;
           }
-          const collected = collectedRequests.get(id);
-          if (collected && kind === "request:body") {
-            collected.chunks.push(
-              payload.bodyKind === "base64"
-                ? base64ToBytes(payload.body)
-                : payload.body
-            );
-            continue;
+          if (aborter.signal.aborted) {
+            // Nobody is waiting for this response any more.
+            requestAborters.delete(id);
+            response.body?.cancel().catch(() => {});
+            return;
           }
-          if (collected) {
-            collectedRequests.delete(id);
-            if (kind === "request:body:error") {
-              send({
-                kind: "response",
-                id,
-                payload: {
-                  headers: {},
-                  statusText: "Internal Server Error",
-                  status: 500,
-                  body: false,
-                },
-              });
-              continue;
-            }
-            if (kind === "request:body:end" || kind === "request:end") {
-              // Complete: handle it now, as a request with a whole body.
-              kind = "request";
-              payload = collected.payload;
-              body = new Blob(collected.chunks);
-            }
+          send({
+            kind: "response",
+            id,
+            payload: {
+              // A list of [name, value] pairs, not an object: an object
+              // keeps only the last of several Set-Cookie headers.
+              headers: [...response.headers],
+              statusText: response.statusText,
+              status: response.status,
+              body: !!response.body,
+            },
+          });
+          if (!response.body) {
+            requestAborters.delete(id);
+          }
+          if (response.body) {
+            setTimeout(async () => {
+              let reader;
+              // Stops the source at once, also while a read is waiting for it.
+              const cancel = () => reader?.cancel().catch(ignore);
+              try {
+                reader = response.body.getReader();
+                aborter.signal.addEventListener("abort", cancel);
+                if (aborter.signal.aborted) return cancel();
+                let { value, done } = await reader.read();
+                while (!done && !aborter.signal.aborted) {
+                  send({
+                    kind: "response:body",
+                    id,
+                    payload: {
+                      body: bytesToBase64(value),
+                      bodyKind: "base64",
+                    },
+                  });
+                  // Backpressure: wait if WebSocket buffer is full
+                  while (
+                    connection.bufferedAmount > 1024 * 64 &&
+                    !aborter.signal.aborted
+                  ) {
+                    await new Promise((r) => setTimeout(r, 10));
+                  }
+                  ({ value, done } = await reader.read());
+                }
+                if (aborter.signal.aborted) return;
+                send({ kind: "response:body:end", id });
+              } catch (err) {
+                cancel();
+                // The body failed part way. After an abort that is
+                // expected (the handler's own fetch was cancelled too).
+                if (aborter.signal.aborted) return;
+                trySend({ kind: "response:body:error", id });
+                this.#reportError("Response body error:", err);
+              } finally {
+                aborter.signal.removeEventListener("abort", cancel);
+                requestAborters.delete(id);
+              }
+            });
           }
         }
-        if (kind === "request") {
-          let response;
-          if (payload.body && !body) {
-            const stream = new TransformStream();
-            body = stream.readable;
-            requestBodyWriters.set(id, stream.writable.getWriter());
-          }
-          const aborter = new AbortController();
-          requestAborters.set(id, aborter);
-
-          let request = new Request(payload.url, {
-            method: payload.method,
-            headers: payload.headers,
-            body: body,
-            duplex: "half",
-            signal: aborter.signal,
-          });
-          if (this.#onRequest) {
-            request = (await this.#onRequest(request)) || request;
-          }
-          try {
-            // The handler may return a Response or a Promise of one.
-            response = Promise.resolve(
-              this.#handler(request, {
-                id,
-                proxy: { agentId: this.#id, requestId: id },
-                state: new Map(),
-              })
-            );
-          } catch (err) {
-            this.#reportError("Handler error:", err);
-            response = Promise.resolve(
-              new Response("Internal Server Error", { status: 500 })
-            );
-          }
-          this.#sessions.set(id, {
-            request,
-            response,
-          });
-          response.then(
-            async (response = new Response(null, { status: 500 })) => {
-              if (this.#onResponse) {
-                response =
-                  (await this.#onResponse(request, response)) || response;
-              }
-              if (aborter.signal.aborted) {
-                // Nobody is waiting for this response any more.
-                requestAborters.delete(id);
-                response.body?.cancel().catch(() => {});
-                return;
-              }
-              const session = this.#sessions.get(id);
-              this.#sessions.set(id, {
-                ...session,
-                response,
-              });
-              send({
-                kind: "response",
-                id,
-                payload: {
-                  // A list of [name, value] pairs, not an object: an object
-                  // keeps only the last of several Set-Cookie headers.
-                  headers: [...response.headers],
-                  statusText: response.statusText,
-                  status: response.status,
-                  body: !!response.body,
-                },
-              });
-              if (!response.body) {
-                requestAborters.delete(id);
-              }
-              if (response.body) {
-                setTimeout(async () => {
-                  const reader = response.body.getReader();
-                  let { value, done } = await reader.read();
-                  while (!done) {
-                    if (aborter.signal.aborted) {
-                      reader.cancel().catch(() => {});
-                      return;
-                    }
-                    send({
-                      kind: "response:body",
-                      id,
-                      payload: {
-                        body: bytesToBase64(value),
-                        bodyKind: "base64",
-                      },
-                    });
-                    // Backpressure: wait if WebSocket buffer is full
-                    while (connection.bufferedAmount > 1024 * 64) {
-                      await new Promise((r) => setTimeout(r, 10));
-                    }
-                    ({ value, done } = await reader.read());
-                  }
-                  requestAborters.delete(id);
-                  send({ kind: "response:body:end", id });
-                });
-              }
-            }
-          ).catch((err) => {
-            requestAborters.delete(id);
-            if (aborter.signal.aborted) return;
-            // The error's own message stays here (log and "error" event);
-            // it is not sent to the client, and it may not be a valid
-            // status text anyway.
-            send({
-              kind: "response",
-              id,
-              payload: {
-                headers: {},
-                statusText: "Internal Server Error",
-                status: 500,
-                body: false,
-              },
-            });
-            this.#reportError("Response error:", err);
-          });
-        } else if (kind === "request:abort") {
-          requestAborters.get(id)?.abort();
-          const writer = requestBodyWriters.get(id);
-          requestBodyWriters.delete(id);
-          writer?.abort().catch(() => {});
-        } else if (kind === "request:body") {
-          const writer = requestBodyWriters.get(id);
-          writer?.write(
+      ).catch((err) => {
+        requestAborters.delete(id);
+        if (aborter.signal.aborted) return;
+        // The error's own message stays here (log and "error" event);
+        // it is not sent to the client, and it may not be a valid
+        // status text anyway.
+        sendFailure(id);
+        this.#reportError("Response error:", err);
+      });
+    };
+    // Not async, so that messages take effect in the order they arrive.
+    const handleMessage = (message) => {
+      let { kind, id, payload } = message;
+      let body = null;
+      if (!streamsRequestBodies) {
+        if (kind === "request" && payload.body) {
+          collectedRequests.set(id, { payload, chunks: [] });
+          return;
+        }
+        const collected = collectedRequests.get(id);
+        if (collected && kind === "request:body") {
+          collected.chunks.push(
             payload.bodyKind === "base64"
               ? base64ToBytes(payload.body)
               : payload.body
           );
-        } else if (kind === "request:body:end" || kind === "request:end") {
-          const writer = requestBodyWriters.get(id);
-          writer?.close();
-          requestBodyWriters.delete(id);
+          return;
+        }
+        if (collected) {
+          collectedRequests.delete(id);
+          if (kind === "request:body:error") {
+            sendFailure(id);
+            return;
+          }
+          if (kind === "request:body:end" || kind === "request:end") {
+            // Complete: handle it now, as a request with a whole body.
+            kind = "request";
+            payload = collected.payload;
+            body = new Blob(collected.chunks);
+          }
+        }
+      }
+      if (kind === "request") {
+        if (payload.body && !body) {
+          const stream = new TransformStream();
+          body = stream.readable;
+          requestBodyWriters.set(id, stream.writable.getWriter());
+        }
+        const aborter = new AbortController();
+        requestAborters.set(id, aborter);
+        const request = new Request(payload.url, {
+          method: payload.method,
+          headers: payload.headers,
+          body: body,
+          duplex: "half",
+          signal: aborter.signal,
+        });
+        // Not awaited: an `onRequest` that reads the body needs the messages
+        // that come after this one, and a slow one must not hold up others.
+        handleRequest(id, request, aborter).catch((err) =>
+          failRequest(kind, id, err)
+        );
+      } else if (kind === "request:abort") {
+        const aborter = requestAborters.get(id);
+        aborter?.abort();
+        const writer = requestBodyWriters.get(id);
+        requestBodyWriters.delete(id);
+        writer?.abort(aborter?.signal.reason).catch(ignore);
+      } else if (kind === "request:body") {
+        const writer = requestBodyWriters.get(id);
+        // Rejects when the handler cancels the body, or the request is
+        // aborted with chunks still unread. Both are normal.
+        writer
+          ?.write(
+            payload.bodyKind === "base64"
+              ? base64ToBytes(payload.body)
+              : payload.body
+          )
+          .catch(ignore);
+      } else if (kind === "request:body:end" || kind === "request:end") {
+        const writer = requestBodyWriters.get(id);
+        writer?.close().catch(ignore);
+        requestBodyWriters.delete(id);
+      } else if (kind === "request:body:error") {
+        const writer = requestBodyWriters.get(id);
+        requestBodyWriters.delete(id);
+        writer?.abort(new Error("Request body failed")).catch(ignore);
+      }
+    };
+    // When the connection is gone nobody is waiting for any of its requests.
+    // Deferred, so that messages that arrived before the close come first.
+    connection.addEventListener("close", () => {
+      setTimeout(() => {
+        for (const aborter of requestAborters.values()) aborter.abort();
+        for (const [id, writer] of requestBodyWriters) {
+          writer.abort(requestAborters.get(id)?.signal.reason).catch(ignore);
+        }
+        requestBodyWriters.clear();
+        collectedRequests.clear();
+      });
+    });
+    setTimeout(async () => {
+      for await (const message of this.#recieve) {
+        try {
+          handleMessage(message);
+        } catch (err) {
+          failRequest(message.kind, message.id, err);
         }
       }
     });
@@ -409,9 +468,20 @@ const Agent = class extends EventEmitter {
                 connection.close?.();
                 return;
               }
+              // As for the WebSocket below: an "error" nobody listens for is
+              // thrown (a peer that sends a bad frame or stops reading).
+              connection.on?.("error", (error) =>
+                this.#reportError("Connection error:", error)
+              );
+              try {
+                this.#runHandshake(connection, secret, success);
+              } catch (error) {
+                this.#reportError("Transport connection error:", error);
+                failed(error);
+                return;
+              }
               established = true;
               connection.on?.("close", closer);
-              this.#runHandshake(connection, secret, success);
             },
             (error) => {
               if (cancelled) return;

@@ -203,7 +203,11 @@ new Server(defaultHandler, options)
 - `strategy`: Gets or sets the current agent selection strategy (setting it validates the same way as `setStrategy`).
 - `fetch`: A bound version of the `fetch` method that can be used directly with HTTP server libraries.
 
-#### A note on authentication
+#### Upgrading from 0.1.x
+
+Upgrade the server before its agents: an older server ignores the message a 0.2 agent sends when a response body fails part way, and its client keeps waiting. The [CHANGELOG](./CHANGELOG.md) lists the breaking changes.
+
+### A note on authentication
 
 The `secret` option is a single shared secret compared (in constant time) against whatever every agent sends in its handshake. A connection is registered by `addConnection()` (or by `listen()`), but it is only routed requests, and its response messages are only accepted, after its handshake has presented the secret; a wrong secret closes it at once, and one that sends no handshake is closed after `handshakeTimeout`. With `allowUnauthenticatedAgents` and no `secret` there is nothing to check, so every registered connection is routed requests straight away. Beyond that there's no per-agent identity, rotation, or session/token model. That's an intentional simplification for now, not an oversight; if you need per-agent credentials or anything more sophisticated, put this behind your own auth layer (e.g. a reverse proxy or VPN in front of the WebSocket port) rather than expecting `dialback` to provide it.
 
@@ -243,7 +247,7 @@ new Agent(address, options)
 
 `Agent` is an event emitter (`node:events` under Node and Deno).
 
-- `error`: a connection error (for example a refused connection or a failing `transport`) or a handler error. If nothing listens for `error`, these are not thrown: a refused connection or a failing handler does not end the process.
+- `error`: a connection error (for example a refused connection or a failing `transport`), a handler error, a request or response body that failed part way, or an `onRequest` that threw. If nothing listens for `error`, these are not thrown: a refused connection or a failing handler does not end the process.
 - `close`: emitted by `close()`.
 
 ### Utility Functions

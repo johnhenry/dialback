@@ -513,6 +513,16 @@ const Server = class {
         entry.detach();
         break;
       }
+      case "response:body:error": {
+        const entry = this.#pendingRequests.get(id);
+        if (!entry || entry.connection !== connection || !entry.bodyController) {
+          return;
+        }
+        this.#pendingRequests.delete(id);
+        entry.detach();
+        entry.bodyController.error(new Error("Agent's response body failed"));
+        break;
+      }
       default:
         this.#log(LOG_LEVELS.DEBUG, "Unhandled message kind from agent:", kind);
     }
@@ -747,7 +757,15 @@ const Server = class {
       }
     } catch (error) {
       this.#logError("Error streaming request body:", error);
-      send({ kind: "request:body:error", id, error: error.message });
+      // The reason can be anything, and the connection may be gone: neither
+      // may become an unhandled rejection.
+      try {
+        send({
+          kind: "request:body:error",
+          id,
+          error: String(error?.message ?? error),
+        });
+      } catch {}
     } finally {
       reader.releaseLock();
     }
