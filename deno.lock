@@ -76,6 +76,7 @@
         "npm:@johnhenry/webwire@0.1",
         "npm:@types/node@18.16.19",
         "npm:esbuild@0.28",
+        "npm:playwright@1.65.1",
         "npm:ws@^8.18.0"
       ]
     }

@@ -18,12 +18,17 @@ Node >= 26, `node:test` (plus a separate Deno suite), ships source directly
 4. `npm run test:deno` -- requires the Deno runtime; CI runs this as a
    separate job. Needs a real, empty `DENO_DIR` at least once to catch
    anything only working "by accident" via unrelated global state.
-5. A genuinely fresh clone:
+5. `npm run test:engines` -- `Server` and `Agent` in a real Firefox
+   (`npx playwright install firefox` first), if you touched request or
+   response bodies. `playwright` is pinned to a version whose Firefox lacks
+   `Request#body`; a newer one passes without testing the fallback.
+6. A genuinely fresh clone:
    `git clone . /tmp/dialback-verifyN && cd $_ && npm ci && npm test`.
-6. Commit, push, close the issue with a comment naming the commit SHA.
+7. Commit, push, close the issue with a comment naming the commit SHA.
 
 CI (`.github/workflows/ci.yml`) runs `test:node` + `test:browsermesh` +
-`test:int` on a Node matrix, and `test:deno` as its own job; match that
+`test:int` on a Node matrix, and `test:deno` and `test:engines` (Firefox,
+Chromium, WebKit) as their own jobs; match that
 locally before pushing.
 
 ## Repo-specific gotchas

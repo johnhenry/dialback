@@ -161,6 +161,10 @@ Deno.serve({ port: 8082 }, (req) => {
 
 The root entry (`Server` and `Agent`) and `dialback/browsermesh` contain no Node built-in imports that a browser bundler (Vite, esbuild, Rollup) cannot resolve. Two things are routed through the package's `imports` map: the Node-only HTTP/WebSocket listener behind `Server#listen()` (`#node-listener`), and the `EventEmitter` base class (`#events`, the real `node:events` under Node and Deno, a tiny built-in emitter elsewhere). The `node` condition gets the real implementations, so Node and Deno behave exactly as before; everything else gets import-free stand-ins, so a bundle pulls in neither `node:stream/promises`, `node:events`, `http` nor `@johnhenry/webwire`. In a page, drive the server with `server.fetch(request)` and `server.addConnection(connection)`; `server.listen()` rejects with an error there. The default `Agent` transport is routed the same way (`#websocket`): the `ws` package under the `node` condition, the platform `WebSocket` elsewhere, so `new Agent("wss://...")` works in a page without a `transport`.
 
+#### Firefox without request-body streams
+
+Older Firefox (seen up to 159; the Firefox 162 build tested has both) has no `Request#body` and cannot build a `Request` from a stream. There, request bodies are not streamed: `server.fetch(request)` reads the whole body before it sends the request to the agent, and an `Agent` collects the whole body before it calls the handler. The body is held in memory, so avoid large uploads there, and a handler cannot answer before the upload is complete. Response bodies are streamed as everywhere else. `Server` and `Agent` detect this on their own; there is nothing to set.
+
 ## API Documentation
 
 ### Server
@@ -428,6 +432,10 @@ Contributions are welcome! Please feel free to submit a Pull Request.
   runs the Node suite. CI also runs `test:browsermesh`, `test:exports`,
   `test:browser`, `test:close` and `test:int`, on Linux and Windows; all of
   them need only Node.
+- **A browser**, only for `npm run test:engines`, which runs `Server` and
+  `Agent` in real Firefox, or in the engines listed in
+  `BROWSERS=firefox,chromium,webkit`. Get it with
+  `npx playwright install firefox`.
 - **Deno 2**, only for `npm run test:deno` and `npm run test:all` (which runs
   the Node suite and then the Deno one). The script is
   `deno test --allow-all test/deno.test.ts`; it resolves the package's

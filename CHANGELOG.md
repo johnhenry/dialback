@@ -78,6 +78,14 @@ and this project will adhere to [Semantic Versioning](https://semver.org/spec/v2
   response correctly; corrected the notes on the secret comparison, browser
   bundles, `upgradeWebSocket`, the `abort` option and the license link.
 
+- **`Server` and `Agent` work in Firefox versions without request-body
+  streams (#23).** There, `Request` has no `body`, so `Server#fetch()`
+  announced a body on every `GET`, never sent one, and the request was never
+  answered; and the agent's handler read the text `[object ReadableStream]`
+  instead of the body. Both now detect this and pass the body on whole, read
+  into memory first. Runtimes with request streams behave as before.
+  `npm run test:engines` checks it in real browsers, in CI too.
+
 ### Changed
 
 - `@johnhenry/webwire` range is now `^0.1.0` (`^0.0.0` could only ever match

@@ -680,19 +680,42 @@ const Server = class {
       headers[key] = value;
     }
 
-    record.send({
-      kind: "request",
-      id,
-      payload: {
-        url: request.url,
-        method: request.method,
-        headers,
-        body: request.body !== null,
-      },
-    });
+    /** @param {ReadableStream | null} body */
+    const sendRequest = (body) => {
+      record.send({
+        kind: "request",
+        id,
+        payload: {
+          url: request.url,
+          method: request.method,
+          headers,
+          body: body !== null,
+        },
+      });
+      if (body) {
+        this.#streamRequestBody(body, id, record.send, connection);
+      }
+    };
 
-    if (request.body) {
-      this.#streamRequestBody(request.body, id, record.send, connection);
+    if (request.body !== undefined) {
+      sendRequest(request.body);
+    } else if (request.method === "GET" || request.method === "HEAD") {
+      sendRequest(null);
+    } else {
+      // Firefox has no `Request#body`, so the only way to learn whether there
+      // is a body is to read all of it first.
+      request.arrayBuffer().then(
+        (bytes) => {
+          // Cancelled, or the agent went away, in the meantime.
+          if (this.#pendingRequests.get(id) !== entry) return;
+          sendRequest(bytes.byteLength > 0 ? new Blob([bytes]).stream() : null);
+        }
+      ).catch((error) => {
+        if (this.#pendingRequests.get(id) !== entry) return;
+        this.#pendingRequests.delete(id);
+        entry.detach();
+        reject(error);
+      });
     }
   }
 
