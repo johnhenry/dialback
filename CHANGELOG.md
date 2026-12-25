@@ -35,6 +35,20 @@ and this project will adhere to [Semantic Versioning](https://semver.org/spec/v2
   and is reported on the `error` event. The server also learns of a response
   body that failed (new `response:body:error` message) and errors the client's
   response instead of leaving it open.
+- **`onRequest` no longer holds up the agent.** The agent waited for it before
+  reading its next message, so an `onRequest` that read the request body
+  stopped the agent for good on the first request with a body, and a slow one
+  delayed every other request. Requests now run `onRequest` side by side.
+- **Agent: errors of a `transport` connection** (a peer that resets it or stops
+  reading) and a handshake that cannot be sent are reported on the `error`
+  event instead of ending the process.
+- **Agent: requests in flight end with their connection or client.** When the
+  connection closes, `request.signal` aborts and an unfinished request body
+  fails; a response body is cancelled at once instead of at its next chunk. A
+  request body that fails at its source now fails in the handler too. The agent
+  also kept every request and response in memory until it exited.
+- **Server: a request body that fails without an `Error`** no longer ends the
+  process.
 - A handler error's message is no longer sent to the client as the response
   status text; the client gets `500 Internal Server Error`.
 

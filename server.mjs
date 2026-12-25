@@ -757,7 +757,15 @@ const Server = class {
       }
     } catch (error) {
       this.#logError("Error streaming request body:", error);
-      send({ kind: "request:body:error", id, error: error.message });
+      // The reason can be anything, and the connection may be gone: neither
+      // may become an unhandled rejection.
+      try {
+        send({
+          kind: "request:body:error",
+          id,
+          error: String(error?.message ?? error),
+        });
+      } catch {}
     } finally {
       reader.releaseLock();
     }

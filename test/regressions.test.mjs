@@ -5,6 +5,7 @@ import { test } from "node:test";
 import assert from "node:assert";
 import net from "node:net";
 import http from "node:http";
+import { EventEmitter } from "node:events";
 import { Agent, Server } from "../index.mjs";
 
 class MockConnection {
@@ -596,6 +597,95 @@ test("one request cannot end the agent", async (t) => {
     assert.strictEqual(response.status, 500);
     assert.strictEqual(errors[0]?.message, "hook");
     await stillServes();
+  });
+
+  await t.test("an onRequest that reads the body, or never settles", async (t) => {
+    const onRequest = async (request) => {
+      if (request.url.endsWith("/hang")) await new Promise(() => {});
+      if (request.method === "POST") await request.clone().text();
+    };
+    const { url, stillServes } = await withTunnel(
+      t,
+      async (request) => new Response(await request.text()),
+      { onRequest }
+    );
+    const response = await within(fetch(url, { method: "POST", body: big }), 2000, "POST");
+    assert.strictEqual((await response.text()).length, big.length);
+    fetch(`${url}hang`).catch(() => {});
+    await sleep(50);
+    await stillServes();
+  });
+
+  await t.test("a response whose source is waiting is cancelled with its client", async (t) => {
+    let cancelled = false;
+    const { url, stillServes } = await withTunnel(t, (request) => {
+      if (request.url.endsWith("/ok")) return new Response("ok");
+      return new Response(
+        new ReadableStream({
+          start: (controller) => controller.enqueue(new Uint8Array(3)),
+          cancel: () => void (cancelled = true),
+        })
+      );
+    });
+    const client = new AbortController();
+    await within(fetch(url, { signal: client.signal }), 2000, "headers");
+    client.abort();
+    await until(() => cancelled, "source cancelled");
+    await stillServes();
+  });
+
+  await t.test("a request body that fails at its source", async () => {
+    const connection = new MockConnection();
+    const agent = new Agent("mock:", { secret: "s", transport: async () => connection });
+    agent.serve(async (request) => new Response(await request.text()));
+    await agent.connection;
+    const payload = { url: "http://a.test/", method: "POST", headers: {}, body: true };
+    deliver(connection, { kind: "request", id: "1", payload });
+    deliver(connection, { kind: "request:body:error", id: "1", error: "gone" });
+    await until(() => connection.sentMessages.some((m) => m.id === "1"), "answered");
+    assert.strictEqual(connection.sentMessages.find((m) => m.id === "1").payload.status, 500);
+    await agent.close();
+
+    // The reason a body fails with can be anything, also nothing.
+    const server = new Server(none, { allowUnauthenticatedAgents: true });
+    const peer = new MockConnection();
+    await server.addConnection(peer);
+    const body = new ReadableStream({ pull: (controller) => controller.error(undefined) });
+    server.fetch(new Request("http://a.test/", { method: "POST", body, duplex: "half" })).catch(() => {});
+    await until(() => peer.sentMessages.some((m) => m.kind === "request:body:error"), "told the agent");
+    await server.close();
+  });
+
+  await t.test("a connection that closes or fails", async () => {
+    const connection = Object.assign(new EventEmitter(), {
+      send() {},
+      close() {},
+      addEventListener: EventEmitter.prototype.on,
+    });
+    const agent = new Agent("mock:", { transport: async () => connection });
+    const errors = [];
+    agent.on("error", (error) => errors.push(error.message));
+    let request, bodyError;
+    agent.serve(async (r) => {
+      request = r;
+      await r.text().catch((error) => (bodyError = error));
+      return new Response("late");
+    });
+    await agent.connection;
+    const payload = { url: "http://a.test/", method: "POST", headers: {}, body: true };
+    connection.emit("message", { data: JSON.stringify({ kind: "request", id: "1", payload }) });
+    connection.emit("error", new Error("reset"));
+    connection.emit("close");
+    await until(() => request?.signal.aborted && bodyError, "handler told");
+    assert.deepStrictEqual(errors, ["reset"]);
+
+    const broken = Object.assign(new EventEmitter(), connection, {
+      send() {
+        throw new Error("cannot send");
+      },
+    });
+    const second = new Agent("mock:", { transport: async () => broken });
+    await assert.rejects(within(second.connection, 1000, "connection"), /cannot send/);
   });
 
   await t.test("request messages that cannot be used", async () => {
