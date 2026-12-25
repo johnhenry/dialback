@@ -13,6 +13,18 @@ and this project will adhere to [Semantic Versioning](https://semver.org/spec/v2
 `response:body:error` message, so with a new agent and an old server a
 response body that fails part way leaves the client waiting.
 
+**Breaking for 0.1.0 users** (details below):
+
+- With a `secret`, requests go only to agents that completed the handshake,
+  and a connection that has not done so within `handshakeTimeout` (10 seconds)
+  is closed.
+- `Agent#connection` rejects when the first connection fails without
+  `reconnect`, and is now typed `Promise<Connection> | null`: strict
+  TypeScript code needs a null check before `.then()`.
+- A handler's error message is no longer sent to the client.
+- Type declarations for exports that never existed, and the `start` script,
+  are gone.
+
 ### Security
 
 - **A connection is only routed requests after its handshake presented the
