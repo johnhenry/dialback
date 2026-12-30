@@ -7,6 +7,13 @@ and this project will adhere to [Semantic Versioning](https://semver.org/spec/v2
 
 ## [Unreleased]
 
+### Fixed
+
+- Tests only: `test/regressions.test.mjs` no longer fails now and then because
+  its port was taken before `listen()`, or because it sent a request before the
+  agent's handshake had arrived. `test/node.test.mjs` no longer needs port 8080
+  to be free (#26).
+
 ## [0.2.0] - 2026-12-24
 
 **Upgrade the server before its agents.** An older server ignores the new

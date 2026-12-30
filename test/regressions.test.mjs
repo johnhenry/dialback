@@ -67,6 +67,23 @@ const freePort = () =>
     });
   });
 
+/**
+ * Let `server` listen on a free port, and return the port. Between the look for
+ * a free port and `listen()` another process, or an outgoing connection, can
+ * take it: then try another one.
+ */
+const listenOnFreePort = async (server, pick = freePort) => {
+  for (let attempt = 1; ; attempt++) {
+    const port = await pick();
+    try {
+      await server.listen(port);
+      return port;
+    } catch (error) {
+      if (error.code !== "EADDRINUSE" || attempt === 20) throw error;
+    }
+  }
+};
+
 const none = () => new Response("no agent", { status: 503 });
 const textOf = async (server, url = "http://test.local/") =>
   (await server.fetch(url)).text();
@@ -219,9 +236,8 @@ test("malformed frames from a peer", async (t) => {
   });
 
   await t.test("a protocol error on an agent socket does not take the server down", async () => {
-    const port = await freePort();
     const server = new Server(none, { secret: "s" });
-    await server.listen(port);
+    const port = await listenOnFreePort(server);
     try {
       const socket = net.connect(port, "127.0.0.1");
       await new Promise((resolve, reject) => {
@@ -323,9 +339,8 @@ test("agent connection errors", async (t) => {
   });
 
   await t.test("close() with reconnect set does not reconnect", async () => {
-    const port = await freePort();
     const server = new Server(none, { secret: "s" });
-    await server.listen(port);
+    const port = await listenOnFreePort(server);
     const agent = new Agent(`ws://127.0.0.1:${port}`, { reconnect: 20, secret: "s" });
     agent.serve(async () => new Response("up"));
     await until(async () => (await textOf(server)) === "up", "agent connected");
@@ -340,15 +355,16 @@ test("agent connection errors", async (t) => {
 test("agent handlers", async (t) => {
   let port, server, agent, errors;
   t.beforeEach(async () => {
-    port = await freePort();
     server = new Server(none, { secret: "s" });
-    await server.listen(port);
+    port = await listenOnFreePort(server);
     agent = new Agent(`ws://127.0.0.1:${port}`, { secret: "s" });
     errors = [];
     agent.on("error", (error) => errors.push(error));
     await agent.connection;
-    await until(() => server.getConnectionByIndex(0), "agent registered");
-    await flush();
+    // An answer, not only a listed connection: the server lists a connection
+    // when it opens, and uses it once the handshake has arrived.
+    agent.serve(() => new Response("ready"));
+    await until(async () => (await textOf(server)) === "ready", "agent answers");
   });
   t.afterEach(async () => {
     await agent.close();
@@ -504,12 +520,27 @@ test("listen() on a port that is already in use rejects", async () => {
   }
 });
 
+test("these tests take another port when theirs is taken before listen()", async () => {
+  const blocker = net.createServer();
+  await new Promise((resolve) => blocker.listen(0, resolve));
+  const taken = blocker.address().port;
+  const picks = [taken, taken];
+  const server = new Server(none, { secret: "s" });
+  try {
+    const port = await listenOnFreePort(server, async () => picks.shift() ?? freePort());
+    assert.notStrictEqual(port, taken);
+    assert.strictEqual(server.listening, true);
+  } finally {
+    await new Promise((resolve) => blocker.close(resolve));
+    if (server.listening) await server.close();
+  }
+});
+
 test("one request cannot end the agent", async (t) => {
   // An unhandled rejection fails these tests, as it would end a process.
   const withTunnel = async (t, handler, agentOptions = {}) => {
-    const port = await freePort();
     const server = new Server(none, { secret: "s" });
-    await server.listen(port);
+    const port = await listenOnFreePort(server);
     const agent = new Agent(`ws://127.0.0.1:${port}`, { secret: "s", ...agentOptions });
     const errors = [];
     agent.on("error", (error) => errors.push(error));

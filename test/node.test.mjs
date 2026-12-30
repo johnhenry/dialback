@@ -42,7 +42,7 @@ test("Server", async (t) => {
 
   await t.test("Server listen and close", async (t) => {
     const server = new Server(undefined, { allowUnauthenticatedAgents: true });
-    await server.listen(8080);
+    await server.listen(0);
     assert.ok(server.listening, "Server should be listening");
     await server.close();
     assert.ok(!server.listening, "Server should not be listening after close");
